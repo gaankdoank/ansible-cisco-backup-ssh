@@ -28,6 +28,15 @@ namespaceOverride: ""
 clusterName: "prod-tma-eks"
 
 ################################################################################
+# Interval for chart-generated periodic metrics, including Collector self-monitoring.
+# Use a positive duration, such as 10s, 1m, or 500ms.
+# Legacy SmartAgent control plane monitors require whole seconds.
+# Explicit receiver configuration overrides take precedence. Collector-bundled
+# discovery configs and Target Allocator jobs retain their own intervals.
+################################################################################
+defaultCollectionInterval: "1m"
+
+################################################################################
 # Splunk Cloud / Splunk Enterprise configuration.
 ################################################################################
 
@@ -40,7 +49,9 @@ splunkPlatform:
   # endpoint for proper extraction of fields.
   endpoint: "https://splunk-nlb-nlb-03ea3e69c8a5908f.elb.ap-southeast-3.amazonaws.com:8088/services/collector/event"
   # Required for Splunk Enterprise/Cloud (if `endpoint` is specified). Splunk
-  # HTTP Event Collector token.
+  # HTTP Event Collector token. The token is stored in a Kubernetes Secret. When
+  # featureGates.mountSplunkSecretAsFile is enabled, the token is mounted as a
+  # file in the collector pods.
   # Alternatively the token can be provided as a secret.
   # Refer to https://github.com/signalfx/splunk-otel-collector-chart/blob/main/docs/advanced-configuration.md#provide-tokens-as-a-secret
   token: "c19fcdf1-5a69-4ccf-82c1-df686e04ce3e"
@@ -60,8 +71,8 @@ splunkPlatform:
   metricsSourcetype: ""
   # Maximum HTTP connections to use simultaneously when sending data.
   maxConnections: 200
-  # Whether to disable gzip compression over HTTP. Defaults to true.
-  disableCompression: true
+  # Whether to disable gzip compression over HTTP. Defaults to false.
+  disableCompression: false
   # HTTP timeout when sending data. Defaults to 10s.
   timeout: 10s
   # Idle connection timeout. defaults to 10s
@@ -153,9 +164,13 @@ splunkPlatform:
     enabled: true
     # Number of consumers that dequeue batches; ignored if enabled is false
     numConsumers: 10
-    # Maximum number of batches kept in memory before applying backpressure; ignored if enabled is false
-    # The sending queue keeps by default all elements in memory, so it is best to keep it small
-    # and allow the collector to slow down ingestion.
+    # Maximum number of items kept in the sending queue before applying backpressure; ignored if enabled is false.
+    # The unit depends on whether featureGates.noDropLogsPipeline is enabled:
+    #   - noDropLogsPipeline disabled (default): queue size is in batches. Keep this small (default 1000)
+    #     to limit memory usage and allow the collector to slow down ingestion.
+    #   - noDropLogsPipeline enabled: queue size is in individual records, not batches. The default
+    #     of 1000 is automatically raised to a minimum of 10000 in this mode. For high-throughput workloads
+    #     consider setting this significantly higher (e.g. 100000).
     queueSize: 1000
 
     # This option enables the persistent queue to store data on the disk instead of memory before sending it to the backend.
@@ -186,7 +201,9 @@ splunkObservability:
   # destination.
   realm: ""
   # Required for Splunk Observability (if `realm` is specified). Splunk
-  # Observability org access token.
+  # Observability org access token. The token is stored in a Kubernetes Secret.
+  # When featureGates.mountSplunkSecretAsFile is enabled, the token is mounted
+  # as a file in the collector pods.
   # Alternatively the accessToken can be provided as a secret.
   # Refer to https://github.com/signalfx/splunk-otel-collector-chart/blob/main/docs/advanced-configuration.md#provide-tokens-as-a-secret
   accessToken: ""
@@ -202,9 +219,11 @@ splunkObservability:
   metricsEnabled: true
   tracesEnabled: true
 
+  # DEPRECATED: This option will be removed in a future release.
   # Option to send Kubernetes events to Splunk Observability Infrastructure Monitoring in the old
-  # format that doesn't provide any correlation with traces and logs.
-  # Consider using `clusterReceiver.eventsEnabled` option instead.
+  # format that doesn't provide any correlation with traces and logs, using the
+  # `smartagent/kubernetes-events` receiver.
+  # Use `clusterReceiver.eventsEnabled` option instead to send Kubernetes events as logs.
   infrastructureMonitoringEventsEnabled: false
 
   # Enables the shared logs pipeline and the splunk_hec/o11y exporter for profiling data.
@@ -218,6 +237,11 @@ splunkObservability:
 
   # Enables Secure Application features
   secureAppEnabled: false
+
+  # Routes database query samples and top queries to Database Monitoring. These are OTLP log
+  # records from a database receiver, not metrics, so they need their own destination.
+  # Applies to any supported database receiver, not just db2.
+  dbMonitoringEnabled: false
 
 ################################################################################
 # Logs collection engine:
@@ -246,15 +270,18 @@ cloudProvider: ""
 # - "gke" (Google Kubernetes Engine / Standard mode)
 # - "gke/autopilot" (Google Kubernetes Engine / Autopilot mode)
 # - "openshift" (RedHat OpenShift)
+# - "talos" (Talos Linux, experimental)
 ################################################################################
 
 distribution: ""
 
 ################################################################################
 # Optional "environment" parameter that will be added to all the telemetry
-# data (traces/logs/metrics) as an attribute. It will allow Splunk Observability
-# users to investigate data coming from different source separately.
-# See: https://docs.splunk.com/observability/apm/set-up-apm/environments.html#setting-the-deployment-environment-span-tag
+# data (traces/logs/metrics), including Collector internal telemetry, as the
+# "deployment.environment.name" resource attribute, and to OpAMP Bridge
+# descriptions as a non-identifying attribute. It will allow Splunk Observability
+# users to investigate data from different sources separately.
+# See: https://help.splunk.com/en/splunk-observability-cloud/monitor-application-performance/set-up-splunk-apm/set-up-deployment-environments-in-splunk-apm
 ################################################################################
 
 # environment: production
@@ -287,13 +314,13 @@ extraAttributes:
 
   # Labels that will be collected from k8s pods (or namespaces) (in case they are set)
   # and added as extra attributes to the telemetry in the following format:
-  # k8s.<pod|namespace>.labels.<label_name>: <label_value>
+  # k8s.<pod|namespace>.label.<label_name>: <label_value>
   #  For example, if you want to collect "my_key" label from your namespaces, you could use the following:
   #  fromLabels:
   #    - key: my_key
   #      from: namespace
   #
-  #  If you want to change the default attribute name `k8s.pod.labels.<label_name>`, you could do that using a `tag_name` field:
+  #  If you want to change the default attribute name `k8s.pod.label.<label_name>`, you could do that using a `tag_name` field:
   #  fromLabels:
   #    - key: my_key
   #      tag_name: my_tag
@@ -302,7 +329,7 @@ extraAttributes:
   #  `key_regex` field can be used to get a specific set of labels that match a regex.
   #  If `key_regex` used is used, the `key` field accepts regexp matching groups.
   #  The following example will fetch all the pod labels and propagate them to the attributes as is,
-  #  without "k8s.pod.labels." prefix. "$" from the matching group must be escaped as "$$".
+  #  without "k8s.pod.label." prefix. "$" from the matching group must be escaped as "$$".
   #  fromLabels:
   #    - key_regex: (.*)
   #      from: pod
@@ -312,7 +339,7 @@ extraAttributes:
 
   # Annotations that will be collected from k8s pods (or namespaces) (in case they are set)
   # and added as extra attributes to the telemetry in the following format:
-  # k8s.<pod|namespace>.annotations.<annotation_name>: <annotation_value>
+  # k8s.<pod|namespace>.annotation.<annotation_name>: <annotation_value>
   # fromAnnotations uses the same extraction rules as fromLabels option so refer examples from the fromLabels option.
   fromAnnotations: []
 
@@ -334,14 +361,19 @@ extraAttributes:
 agent:
   enabled: true
 
+  # Forward the caller's `X-SF-Token` to Splunk Observability (via OTLP) and to the OpAMP
+  # HTTP forwarder egress. When false, `splunkObservability.accessToken` is used instead.
+  tokenPassthrough: false
+
   # Metric collection from k8s control plane components.
   # For control plane configuration details see: docs/advanced-configuration.md#control-plane-metrics
   controlPlaneMetrics:
-    # Scrape interval for Prometheus receivers collecting control plane metrics.
+    # Optional interval for control plane metrics, including legacy SmartAgent monitors.
     # This value is also used by the EKS apiserver Prometheus receiver in the
     # cluster receiver when featureGates.enableEKSApiServerMetrics is enabled.
-    # Accepts Prometheus duration strings (e.g. 10s, 1m).
-    scrapeInterval: 10s
+    # An empty value inherits defaultCollectionInterval.
+    # Accepts durations such as 10s or 1m (whole seconds for legacy monitors).
+    scrapeInterval: ""
     apiserver:
       # Specifies whether to collect apiserver metrics.
       enabled: true
@@ -448,6 +480,14 @@ agent:
   # Please note that on uninstallation of the chart, the permissions added to the
   # host log directories for given uid/gid are not reverted.
 
+  # Pod security context applied to the agent daemonset. The default fsGroup lets
+  # non-root Collector containers read group-readable Splunk Secret files. The
+  # chart removes fsGroup from Windows pods because it is Linux-specific.
+  # OpenShift users should set a value allowed by their SCC if the chart-created
+  # SCC is disabled or overridden.
+  podSecurityContext:
+    fsGroup: 999
+
   securityContext: {}
   #   runAsUser: 20000
   #   runAsGroup: 20000
@@ -526,6 +566,12 @@ agent:
 clusterReceiver:
   enabled: true
 
+  # Send cluster receiver metrics and Kubernetes entity events to the gateway over OTLP instead of directly
+  # to the backends. Kubernetes property updates are sent through the gateway's http_forwarder or, with
+  # featureGates.useEntityEventsForK8sProperties, as entity events converted to property updates by the gateway.
+  # Requires gateway.enabled. Kubernetes events, objects, and EKS API server histograms are still sent directly.
+  sendThroughGateway: false
+
   # Need to be adjusted based on size of the monitored cluster
   resources:
     limits:
@@ -536,8 +582,12 @@ clusterReceiver:
   tolerations: []
   affinity: {}
 
-  # Pod configurations
-  podSecurityContext: {}
+  # Pod configurations. The default fsGroup lets non-root Collector containers
+  # read group-readable Splunk Secret files. The chart removes fsGroup from
+  # Windows pods because it is Linux-specific. OpenShift users should set a value
+  # allowed by their SCC if the chart-created SCC is disabled or overridden.
+  podSecurityContext:
+    fsGroup: 999
   terminationGracePeriodSeconds: 600
   priorityClassName: ""
 
@@ -611,6 +661,14 @@ clusterReceiver:
     - name: pods
       mode: pull
       interval: 6h
+    - name: networkpolicies
+      mode: pull
+      interval: 6h
+      group: networking.k8s.io
+    - name: customresourcedefinitions
+      mode: pull
+      interval: 6h
+      group: apiextensions.k8s.io
 
   # hostNetwork schedules the pod with the host's network namespace.
   # The default value depends on distribution option: true for eks/auto-mode, otherwise false.
@@ -758,6 +816,43 @@ logsCollection:
 
 
 ################################################################################
+# Experimental Logs-to-Metrics configuration.
+# This interface is experimental, is not guaranteed to be stable, and may change
+# at any time.
+################################################################################
+
+logsToMetrics:
+  # Generate selected metrics from Kubernetes container logs collected by the agent.
+  enabled: false
+  # Resource identity retained on generated metrics. Workload aggregation limits
+  # MTS by dropping unique pod, node, container ID, and service instance identity.
+  # Instance aggregation retains that identity for per-instance correlation.
+  aggregation: workload
+  # Map exact, flat log attribute or top-level JSON keys to supported catalog
+  # inputs. Canonical target fields take precedence over mapped source fields.
+  # A maximum of 16 mappings is supported; see the advanced configuration guide
+  # for the allowed targets and cardinality guidance.
+  fieldMappings: []
+  # Metric names to enable from the supported catalog. The defaults are the
+  # Recommended rules supported by the agent file_log receiver. Add Conditional,
+  # Optional, or Advanced rules explicitly. Kubernetes Event rules are not
+  # supported by this agent catalog. An empty list enables every supported rule.
+  rules:
+    - app.log.error.count
+    - http.server.error.count
+  # Exact-match allowlists applied before rule evaluation. Empty selectors match
+  # all values. Namespace lists and workload selectors use OR internally;
+  # configured scope types and every pod label must all match.
+  scope:
+    namespaces: []
+    # Exact Kubernetes workload kind/name pairs. Supported kinds are Deployment,
+    # StatefulSet, DaemonSet, CronJob, Job, and ReplicaSet.
+    workloads: []
+    # Exact pod label key/value pairs. All configured labels must match. Labels
+    # are used only for selection and are not retained on generated metrics.
+    podLabels: {}
+
+################################################################################
 # Docker image configuration
 ################################################################################
 
@@ -787,6 +882,8 @@ image:
 
   # Image to be used by a container to validate the secret's presence ahead of starting a helm install or upgrade using pre-install and pre-upgrade Helm hooks.
   # Effective only if `secret.create` is set to false and `secret.validateSecret` is set to true (default).
+  # The hook implementation requires Linux: it runs `sh -c` and mounts the
+  # Secret at `/otel/secret`. A custom image must support this contract.
   validateSecret:
     # The registry and name of the Universal Base Image 9 image to pull
     repository: registry.access.redhat.com/ubi9/ubi
@@ -794,7 +891,6 @@ image:
     tag: ""
     # The policy that specifies when the user wants the Universal Base images to be pulled
     pullPolicy: IfNotPresent
-
 
 ################################################################################
 # Extra system configuration
@@ -828,6 +924,9 @@ rbac:
 secret:
   create: true
   name: ""
+  # File mode for files mounted from the Splunk secret. The default is group
+  # read-only so token files are not readable by other users in the container.
+  defaultMode: "0440"
   # Specifies whether secret provided by user should be validated.
   validateSecret: true
   # Secret annotations
@@ -871,7 +970,8 @@ priorityClassName: ""
 readinessProbe: {}
 livenessProbe: {}
 
-# Specifies whether to apply for k8s cluster with windows worker node.
+# Specifies whether Collector workloads target Windows worker nodes. Linux-only
+# supporting workloads and enabled subcharts still require schedulable Linux nodes.
 isWindows: false
 
 # Whether to automatically create Openshift SCC or to create it manually.
@@ -886,18 +986,158 @@ securityContextConstraints:
 securityContextConstraintsOverwrite: {}
 
 ################################################################################
+# Splunk Remote Management configuration.
+# When enabled, the chart deploys an OpAMP Bridge instance that connects to
+# Splunk Observability Cloud and manages collector workloads created by this
+# Helm release. The default install path is a single value:
+# remoteManagement.enabled=true
+################################################################################
+
+remoteManagement:
+  # Deploy the OpAMP Bridge and configure it to manage chart-created collectors.
+  # Requires splunkObservability.realm and splunkObservability.accessToken.
+  enabled: false
+
+  collectorConfig:
+    # Controls how Helm upgrades handle collector ConfigMaps managed by OpAMP Bridge.
+    # When set to preserve, Helm preserves live ConfigMap data after the ConfigMap
+    # has been marked as remote-managed. When set to resetFromHelm, Helm renders
+    # collector config from chart values even if the live ConfigMap was previously
+    # marked as remote-managed.
+    upgradeStrategy: preserve
+
+  opampBridge:
+    # OpAMP server endpoint for the bridge. When empty, the chart uses the
+    # Splunk Observability OpAMP endpoint for the configured realm:
+    # https://ingest.<realm>.observability.splunkcloud.com/v1/opamp
+    endpoint: ""
+
+    image:
+      # The registry and name of the OpenTelemetry Operator OpAMP Bridge image to pull
+      repository: ghcr.io/open-telemetry/opentelemetry-operator/operator-opamp-bridge
+      # The tag of the OpenTelemetry Operator OpAMP Bridge image to pull
+      tag: v0.161.0
+      # The policy that specifies when the OpAMP Bridge image should be pulled
+      pullPolicy: IfNotPresent
+
+    # Optional bridge name reported to the OpAMP server and used for bridge resources.
+    name: ""
+
+    # OpAMP heartbeat interval.
+    heartbeatInterval: 30s
+
+    # Headers sent to the OpAMP server. When empty, the chart sets X-SF-Token
+    # from the Splunk Observability access token.
+    headers: {}
+
+    # TLS settings for the OpAMP server connection.
+    tls: {}
+      # insecure: false
+      # insecure_skip_verify: false
+
+    capabilities:
+      AcceptsRemoteConfig: true
+      ReportsEffectiveConfig: true
+      ReportsHealth: true
+      ReportsOwnMetrics: true
+      ReportsRemoteConfig: true
+
+    # Optional allowed OpenTelemetry components for remote config validation.
+    componentsAllowed: {}
+
+    description:
+      non_identifying_attributes: {}
+
+    workloads:
+      agent:
+        # Manage the DaemonSet created when agent.enabled=true.
+        enabled: true
+        type: otel-agent
+        configName: agent
+        serviceMode: agent
+        description:
+          non_identifying_attributes: {}
+      gateway:
+        # Manage the gateway Deployment/StatefulSet created when gateway.enabled=true.
+        enabled: true
+        type: otel-collector
+        configName: gateway
+        serviceMode: gateway
+        description:
+          non_identifying_attributes: {}
+      clusterReceiver:
+        # Manage the cluster receiver Deployment/StatefulSet created when clusterReceiver is active.
+        enabled: true
+        type: otel-collector
+        configName: cluster-receiver
+        serviceMode: clusterReceiver
+        description:
+          non_identifying_attributes: {}
+
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi
+
+    serviceAccount:
+      create: true
+      name: ""
+      annotations: {}
+
+    rbac:
+      create: true
+
+    podSecurityContext:
+      runAsNonRoot: true
+      seccompProfile:
+        type: RuntimeDefault
+
+    containerSecurityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+          - ALL
+      readOnlyRootFilesystem: true
+      runAsNonRoot: true
+
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    topologySpreadConstraints: []
+    priorityClassName: ""
+    podAnnotations: {}
+    podLabels: {}
+    extraEnvs: []
+    extraVolumes: []
+    extraVolumeMounts: []
+
+    # Additional standalone agents to add to the bridge config. Use this full
+    # standalone agent structure for workloads not created by this chart.
+    extraAgents: []
+
+################################################################################
 # OpenTelemetry "collector" k8s deployment configuration.
 # This is an additional deployment of OpenTelemetry collector that can be used
-# to pass traces trough it, make k8s metadata enrichment and batching.
+# to pass traces through it, make k8s metadata enrichment and batching.
 # Another use case is to point tracing instrumentation libraries directly to
 # the collector endpoint instead of local agents. The collector running in the
 # passthrough mode is recommended for large k8s clusters, disabled by default.
 ################################################################################
 
 gateway:
-  # Defines if collector deployment is enabled
+  # Defines if the gateway collector workload is enabled
   # Recommended for large k8s clusters, disabled by default.
   enabled: false
+
+  # Forward the caller's `X-SF-Token` to Splunk Observability.
+  # When false, `splunkObservability.accessToken` is used instead.
+  tokenPassthrough: true
+
+  # Gateway workload mode. Supported values: deployment, statefulset.
+  mode: deployment
 
   # Number of collector replicas
   # Set to null if using HorizontalPodAutoscaler to avoid conflicts
@@ -923,6 +1163,12 @@ gateway:
       containerPort: 14250
       protocol: TCP
       enabled_for: [traces]
+    signalfx:
+      containerPort: 9943
+      protocol: TCP
+      # SignalFx metrics enabled in gateway for all telemetry types since there may be
+      # bundled metrics.
+      enabled_for: [metrics, traces, logs]
     zipkin:
       containerPort: 9411
       protocol: TCP
@@ -952,14 +1198,24 @@ gateway:
     # Service annotations
     annotations: {}
 
+  # Optional headless service used for StatefulSet pod identity DNS records.
+  # This only applies when gateway.mode=statefulset.
+  headlessService:
+    enabled: false
+    annotations: {}
+
   # Scheduling configurations
   nodeSelector: {}
   tolerations: []
   affinity: {}
   topologySpreadConstraints: []
 
-  # Pod configurations
-  podSecurityContext: {}
+  # Pod configurations. The default fsGroup lets non-root Collector containers
+  # read group-readable Splunk Secret files. The chart removes fsGroup from
+  # Windows pods because it is Linux-specific. OpenShift users should set a value
+  # allowed by their SCC if the chart-created SCC is disabled or overridden.
+  podSecurityContext:
+    fsGroup: 999
   terminationGracePeriodSeconds: 600
   priorityClassName: ""
 
@@ -979,6 +1235,11 @@ gateway:
   # Extra volumes to be mounted to the OTel Collector container.
   extraVolumes: []
   extraVolumeMounts: []
+
+  # Additional StatefulSet-only spec fields.
+  # These are only applied when gateway.mode is set to statefulset.
+  # Example keys: volumeClaimTemplates, podManagementPolicy, persistentVolumeClaimRetentionPolicy.
+  statefulsetSpec: {}
 
   # Enable or disable features of the gateway.
   featureGates: ""
@@ -1089,7 +1350,7 @@ instrumentation:
       # "b3multi": B3 Multi
       # "jaeger": Jaeger
       # "xray": AWS X-Ray (third party)
-      # "ottrace": OT Trace (third party)
+      # "ottrace": OT Trace (third party) # codespell:ignore
       # "none": No automatically configured propagator.
 
     # Optional "sampler" parameter for enabling trace sampling, see: https://opentelemetry.io/docs/concepts/sdk-configuration/general-sdk-configuration/#otel_traces_sampler
@@ -1122,7 +1383,7 @@ instrumentation:
       #   - name: APACHE_ENV_VAR
       #     value: apache_value
     dotnet:
-      image: ghcr.io/signalfx/splunk-otel-dotnet/splunk-otel-dotnet:v1.14.0
+      image: ghcr.io/signalfx/splunk-otel-dotnet/splunk-otel-dotnet:v1.19.0
       env:
         - name: OTEL_DOTNET_AUTO_PLUGINS
           value: Splunk.OpenTelemetry.AutoInstrumentation.Plugin,Splunk.OpenTelemetry.AutoInstrumentation
@@ -1131,12 +1392,13 @@ instrumentation:
         - name: OTEL_DOTNET_AUTO_RESOURCE_DETECTOR_ENABLED
           value: false
     go:
-      image: ghcr.io/open-telemetry/opentelemetry-go-instrumentation/autoinstrumentation-go:v0.23.0
+      image: ghcr.io/open-telemetry/opentelemetry-go-instrumentation/autoinstrumentation-go:v0.24.0
       # env:
       #   - name: GO_ENV_VAR
       #     value: go_value
     java:
-      image: ghcr.io/signalfx/splunk-otel-java/splunk-otel-java:v2.27.0
+      image: ghcr.io/signalfx/splunk-otel-java/splunk-otel-java:v2.34.0
+      secureAppImage: ghcr.io/signalfx/splunk-otel-java/splunk-otel-java-csa:v2.34.0
       env:
         - name: OTEL_RESOURCE_DISABLED_KEYS
           value: process.executable.path,process.command_args
@@ -1155,26 +1417,17 @@ instrumentation:
       #     cpu: 100m
       #     memory: 200Mi
     nodejs:
-      image: ghcr.io/signalfx/splunk-otel-js/splunk-otel-js:v4.7.1
+      image: ghcr.io/signalfx/splunk-otel-js/splunk-otel-js:v4.14.0
       # env:
       #   - name: NODEJS_ENV_VAR
       #     value: nodejs_value
     python:
-      image: quay.io/signalfx/splunk-otel-instrumentation-python:v2.7.0
+      image: quay.io/signalfx/splunk-otel-instrumentation-python:v2.15.0
+      secureAppImage: quay.io/signalfx/splunk-otel-instrumentation-python:v2-secureapp
       env:
         - name: OTEL_EXPERIMENTAL_RESOURCE_DETECTORS
           value: ""
   # Auto-instrumentation Libraries (End)
-
-# Note - Installing certmanager as a subchart is deprecated and will be removed in the future.
-# The recommended approach is to use the chart's default of generating self-signed cert or
-# to install cert-manager separately.
-# The cert-manager is a CNCF application deployed as a subchart and used for supporting operators that require TLS certificates.
-# Full list of Helm value configurations: https://artifacthub.io/packages/helm/cert-manager/cert-manager?modal=values
-# Not available in EKS Add-on.
-certmanager:
-  enabled: false
-  installCRDs: true
 
 # OpenTelemetry eBPF Instrumentation (OBI) configuration.
 #
@@ -1199,8 +1452,8 @@ obi:
 
   image:
     # Image configuration for eBPF instrumentation.
-    # NOTE: Keep this tag in sync with the OBI chart version specified in Chart.yaml.
-    tag: "v0.7.1"
+    # When empty, the OBI subchart uses its appVersion.
+    tag: ""
 
   podSecurityContext:
     # Pod Security Context - Required for eBPF to access kernel capabilities
@@ -1367,18 +1620,9 @@ obi:
         path: /sys/kernel/security
         type: Directory
 
-    # Required for proper context propagation in requests.
-    - name: cgroup
-      hostPath:
-        path: /sys/fs/cgroup
-        type: Directory
-
   volumeMounts:
     - name: kernel-security
       mountPath: /sys/kernel/security
-      readOnly: true
-    - name: cgroup
-      mountPath: /sys/fs/cgroup
       readOnly: true
 
 ################################################################################
@@ -1387,42 +1631,44 @@ obi:
 # maturity level and be experimental. There may be breaking changes or Operator
 # features may be replaced entirely with a better alternative in the future.
 #
-# The Target Allocator is running as a deployment with a replica count of 1.
+# The Target Allocator is run as a deployment with a replica count of 1.
 # It discovers scraping configurations from ServiceMonitor and PodMonitor CRDs and
 # assigns them to collectors.
-# Related documentation: https://github.com/open-telemetry/opentelemetry-operator/tree/main/cmd/otel-allocator
+# Related documentation: https://github.com/open-telemetry/opentelemetry-helm-charts/tree/main/charts/opentelemetry-target-allocator
 # Not available in EKS Add-on.
 ################################################################################
 
-targetAllocator:
+targetallocator:
   enabled: false
-  image: ghcr.io/open-telemetry/opentelemetry-operator/target-allocator:v0.132.0
-  resources: {}
-  serviceAccount:
-    # Specifies whether a ServiceAccount should be created
-    create: true
-    # The name of the ServiceAccount to use.
-    # If not set and create is true, a name is generated using the fullname template
-    name: ""
+  # The Target Allocator image is Linux-only.
+  nodeSelector:
+    kubernetes.io/os: linux
+  targetAllocator:
+    config:
+      allocation_strategy: per-node
+      collector_selector:
+        matchlabels:
+          component: otel-collector-agent
 
-    # Service account annotations
-    annotations: {}
-  config:
-    allocation_strategy: per-node
-    # Optional: Namespace where the collector pods are running. Defaults to the release namespace,
-    collector_namespace: ""
-    collector_selector:
-      matchlabels:
-        component: otel-collector-agent
-    prometheus_cr:
-      enabled: true
-      scrapeInterval: 30s
-      # An empty value means any service monitor will be accepted.
-      service_monitor_selector: {}
-      # An empty value means any pod monitor will be accepted.
-      pod_monitor_selector: {}
+################################################################################
+# IBM Db2 receiver. Collects Db2 metrics and query samples and exports them over OTLP
+# to this release's Collector, running as its own Deployment rather than inside it.
+#
+# Query samples are OTLP log records, so they need a logs destination enabled on this
+# chart; metrics need nothing extra. Endpoint overrides and that setup are covered in
+# docs/advanced-configuration.md#ibm-db2-monitoring, and the full receiver reference in
+# https://github.com/signalfx/splunk-otel-db2
+#
+# Not available in EKS Add-on.
+################################################################################
 
-    filter_strategy: relabel-config
+db2:
+  # Keep this key present even when false. Helm ignores a `condition` whose values
+  # path does not resolve and installs the subchart anyway.
+  enabled: false
+  # The Db2 receiver image is Linux-only.
+  nodeSelector:
+    kubernetes.io/os: linux
 
 ################################################################################
 # Helm Chart Feature Gates.
@@ -1432,11 +1678,6 @@ targetAllocator:
 ################################################################################
 
 featureGates:
-  # Use Light Prometheus Receiver for metrics collection from discovered Prometheus endpoints.
-  # https://github.com/signalfx/splunk-otel-collector/tree/main/internal/receiver/lightprometheusreceiver
-  # Light Prometheus Receiver is optimized for performance and reduced memory footprint.
-  # From the other hand, it does not support all Prometheus configuration options.
-  useLightPrometheusReceiver: false
   # The feature gate enables experimental exporter batching instead of batch processor. This feature
   # ensures the backpressure is propagated to the file readers and no data is dropped.
   # Not recommended to use with enabled gateway.
@@ -1445,6 +1686,14 @@ featureGates:
   # and target allocator deployments.
   # AKS clusters with Azure Policy enabled might need to enable this to resolve automountServiceAccountToken policy.
   explicitMountServiceAccountToken: false
+  # Mount Splunk Observability and Splunk Platform HEC tokens from the Splunk
+  # Secret and configure the default Collector configuration to read them from files.
+  # Token environment variables are not created when this is enabled. Custom
+  # Collector configuration must replace:
+  #   ${SPLUNK_OBSERVABILITY_ACCESS_TOKEN} with ${file:/otel/etc/splunk_observability_access_token}
+  #   ${SPLUNK_PLATFORM_HEC_TOKEN} with ${file:/otel/etc/splunk_platform_hec_token}
+  # This option is not currently supported on GKE Autopilot.
+  mountSplunkSecretAsFile: false
   # Use a specific metrics pipeline to report control plane metrics as histograms. Enabled by default.
   useControlPlaneMetricsHistogramData: true
   # The feature gate provides a fix for a scenario where some logs might be missed due to the pod log file being
@@ -1468,6 +1717,14 @@ featureGates:
   # Requires Splunk Observability to be configured (splunkObservability.realm or ingestUrl must be set).
   # This feature is experimental and may change or be removed in future releases.
   enableK8sEntities: false
+  # Enable entity events mode for Kubernetes property updates. When enabled, the k8s_cluster receiver
+  # skips metadata_exporters (PATCH mode) and routes entity events to the signalfx exporter using PUT semantics.
+  # Also enables the exporter.signalfx.consumeEntityEvents collector feature gate on the cluster receiver.
+  # With clusterReceiver.sendThroughGateway, the gateway converts the entity events instead.
+  # Sets the k8s_cluster receiver metadata_collection_interval to 6h, since every periodic collection
+  # resends the full state of all objects.
+  # Requires splunkObservability.metricsEnabled.
+  useEntityEventsForK8sProperties: false
   # Include "component: otel-collector-agent" in the agent DaemonSet's selector.matchLabels.
   # Because selector.matchLabels is immutable, enabling this on an existing installation
   # requires additional steps. See:
